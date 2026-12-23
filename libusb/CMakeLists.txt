@@ -39,11 +39,14 @@ else()
   set(GEN_DESCRIBE_COMMAND "sh" "${CMAKE_SOURCE_DIR}/build-aux/gen-describe.sh")
 endif()
 
-# Create a custom rule to generate the header file
-add_custom_command(
-  OUTPUT "${VERSION_DESCRIBE_H}"
+# Generate the header file on every build, as upstream does in Makefile.am. An
+# add_custom_command() would run only once, because the tag is not a file that
+# it could depend on. The script rewrites the header only if the tag has changed,
+# so nothing is compiled again without need.
+add_custom_target(version_describe
   COMMAND ${CMAKE_COMMAND} -E make_directory "${LIBUSB_GEN_INCLUDE_DIR}"
   COMMAND ${GEN_DESCRIBE_COMMAND} "${CMAKE_SOURCE_DIR}" "${VERSION_DESCRIBE_H}"
+  BYPRODUCTS "${VERSION_DESCRIBE_H}"
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   COMMENT "Generating version_describe.h via libusb script..."
   VERBATIM
@@ -52,6 +55,7 @@ add_custom_command(
 # ------------------------------------------------------------------------------
 # libusb DLL
 add_library(libusb STATIC)
+add_dependencies(libusb version_describe)
 # setup platform-specific sources, compile and linker options
 if(WIN32 AND NOT MinGW)
   target_compile_definitions(libusb PRIVATE
