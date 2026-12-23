@@ -1,6 +1,6 @@
 # libusb
 
-This fork of libusb is prepared for seamless integration into [OneLuaPro](https://github.com/KritzelKratzel/OneLuaPro) using CMake build infrastructure with MSVC compilers. 
+This fork of libusb is prepared for seamless integration into [OneLuaPro](https://github.com/OneLuaPro/OneLuaPro) using CMake build infrastructure with MSVC compilers.
 The remainder of the README is identical to the original author's version.
 
 libusb is a library for USB device access from Linux, macOS,
