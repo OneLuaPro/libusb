@@ -247,7 +247,20 @@ struct winusb_device_priv {
 	bool initialized;
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
 	bool seen_during_scan; // set true for each device encountered during windows_get_device_list
-	bool seen_before_scan; // set true for each device encountered before windows_get_device_list
+	// DEVICE_ARRIVED is withheld until a scan proves the device usable, or
+	// proves that nothing usable is coming; the device stays attached so
+	// its child devnodes keep resolving to it (windows_resolve_pending_announcements)
+	bool announce_pending;
+	// Driver stack seen fully settled by an earlier scan: the interface paths
+	// the next scan finds are then all there will be
+	bool settled_observed;
+	// GetTickCount() tick at which this device's announcement was first
+	// withheld: the give-up ceiling is counted per device, not for the
+	// monitor as a whole. A 32-bit tick because usbi_get_device_priv() only
+	// guarantees pointer alignment, so a 64-bit field can straddle an 8-byte
+	// boundary on Win32. Only read while announce_pending is set, which is
+	// where it is written, so it needs no unarmed value.
+	DWORD pending_since;
 #endif
 	bool root_hub;
 	uint8_t active_config;
@@ -303,13 +316,12 @@ enum WINUSB_ZLP {
 };
 
 struct winusb_device_handle_priv {
-	int active_interface;
 	struct {
 		HANDLE dev_handle; // WinUSB needs an extra handle for the file
 		HANDLE api_handle; // used by the API to communicate with the device
 		uint8_t zlp[USB_MAXENDPOINTS]; // Current per-endpoint SHORT_PACKET_TERMINATE status (enum WINUSB_ZLP)
 	} interface_handle[USB_MAXINTERFACES];
-	int autoclaim_count[USB_MAXINTERFACES]; // For auto-release
+	int autoinit_count[USB_MAXINTERFACES]; // For auto-deinitialization
 };
 
 struct usbdk_transfer_priv {
@@ -357,6 +369,8 @@ struct windows_backend {
 		uint8_t bConfigurationValue, void **buffer);
 	int (*get_configuration)(struct libusb_device_handle *dev_handle, uint8_t *config);
 	int (*set_configuration)(struct libusb_device_handle *dev_handle, uint8_t config);
+	int (*initialize_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
+	int (*deinitialize_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*claim_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*release_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*set_interface_altsetting)(struct libusb_device_handle *dev_handle,
@@ -389,9 +403,13 @@ enum windows_iocp_state {
 
 struct windows_context_priv {
 	const struct windows_backend *backend;
+	bool exclusive_claim; // LIBUSB_OPTION_WINDOWS_EXCLUSIVE_CLAIM
 	HANDLE completion_port;
 	HANDLE completion_port_thread;
 	usbi_atomic_t completion_port_state; // enum windows_iocp_state
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+	bool initial_scan_started; // protected by active_contexts_lock
+#endif
 };
 
 union windows_device_priv {

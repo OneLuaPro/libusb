@@ -37,6 +37,10 @@
 #include "libusbi.h"
 #include "windows_winusb.h"
 
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+#include "windows_hotplug.h"
+#endif
+
 #define HANDLE_VALID(h) (((h) != NULL) && ((h) != INVALID_HANDLE_VALUE))
 
 // The below macro is used in conjunction with safe loops.
@@ -56,6 +60,8 @@ static void winusbx_exit(void);
 static int winusbx_open(int sub_api, struct libusb_device_handle *dev_handle);
 static void winusbx_close(int sub_api, struct libusb_device_handle *dev_handle);
 static int winusbx_configure_endpoints(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
+static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
+static int winusbx_deinitialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
 static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
 static int winusbx_release_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
 static int winusbx_submit_control_transfer(int sub_api, struct usbi_transfer *itransfer);
@@ -74,6 +80,8 @@ static bool hid_init(struct libusb_context *ctx);
 static void hid_exit(void);
 static int hid_open(int sub_api, struct libusb_device_handle *dev_handle);
 static void hid_close(int sub_api, struct libusb_device_handle *dev_handle);
+static int hid_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
+static int hid_deinitialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
 static int hid_claim_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
 static int hid_release_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
 static int hid_set_interface_altsetting(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface, uint8_t altsetting);
@@ -85,6 +93,8 @@ static enum libusb_transfer_status hid_copy_transfer_data(int sub_api, struct us
 // Composite API prototypes
 static int composite_open(int sub_api, struct libusb_device_handle *dev_handle);
 static void composite_close(int sub_api, struct libusb_device_handle *dev_handle);
+static int composite_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
+static int composite_deinitialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
 static int composite_claim_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
 static int composite_set_interface_altsetting(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface, uint8_t altsetting);
 static int composite_release_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface);
@@ -98,8 +108,10 @@ static enum libusb_transfer_status composite_copy_transfer_data(int sub_api, str
 static int composite_endpoint_supports_raw_io(int sub_api, struct libusb_device_handle* dev_handle, uint8_t endpoint);
 static int composite_endpoint_set_raw_io(int sub_api, struct libusb_device_handle* dev_handle, uint8_t endpoint, int enable);
 static int composite_get_max_raw_io_transfer_size(int sub_api, struct libusb_device_handle* dev_handle, uint8_t endpoint);
+// Other prototypes
+static bool find_dev_port_number_by_descriptor(struct libusb_device *dev, struct libusb_device *parent_dev, DWORD hint_port, bool reject_serial_mismatch, DWORD *port_nr);
 
-static usbi_mutex_t autoclaim_lock;
+static usbi_mutex_t autoinit_lock;
 
 // API globals
 static struct winusb_interface WinUSBX[SUB_API_MAX];
@@ -191,6 +203,9 @@ static bool init_dlls(struct libusb_context *ctx)
 	DLL_GET_HANDLE(ctx, Cfgmgr32);
 	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_Parent, true);
 	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_Child, true);
+	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_Sibling, true);
+	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_DevNode_Status, true);
+	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_DevNode_Registry_PropertyA, true);
 
 	// Prefixed to avoid conflict with header files
 	DLL_GET_HANDLE(ctx, AdvAPI32);
@@ -475,6 +490,128 @@ static struct libusb_device *get_ancestor(struct libusb_context *ctx,
 	return dev;
 }
 
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+/*
+ * Whether Windows has finished bringing up a devnode's driver stack.
+ *
+ * A devnode is final once started (DN_STARTED) or once Windows gave up on
+ * it (DN_HAS_PROBLEM): waiting longer cannot help then, so such a device
+ * gets announced as-is. usbccgp and HidUsb expose their functionality
+ * through child devnodes they create asynchronously after starting, so the
+ * walk recurses through those, and only those: a hub's children are
+ * independent devices with their own lifecycle.
+ */
+static bool windows_devnode_settled(struct libusb_context *ctx, struct winusb_device_priv *priv,
+	DEVINST devinst, unsigned int depth)
+{
+	ULONG status, problem;
+	char service[64];
+	ULONG size = sizeof(service);
+	ULONG reg_type;
+	DEVINST child_devinst;
+	CONFIGRET cr;
+	bool is_hidusb;
+
+	if (depth > 4)
+		return true; // Never seen on USB; do not let a cyclic tree hang us
+
+	cr = CM_Get_DevNode_Status(&status, &problem, devinst, 0);
+	if (cr != CR_SUCCESS) {
+		usbi_warn(ctx, "could not get devnode status for device '%s' (CR error %lu), assuming settled",
+			priv->dev_id, ULONG_CAST(cr));
+		return true;
+	}
+
+	if (status & DN_HAS_PROBLEM)
+		return true;
+
+	if (!(status & DN_STARTED))
+		return false;
+
+	if (CM_Get_DevNode_Registry_PropertyA(devinst, CM_DRP_SERVICE, &reg_type, service, &size, 0) != CR_SUCCESS)
+		return true;
+
+	is_hidusb = (_stricmp(service, "HidUsb") == 0);
+	if (!is_hidusb && (_stricmp(service, "usbccgp") != 0))
+		return true;
+
+	if (CM_Get_Child(&child_devinst, devinst, 0) != CR_SUCCESS)
+		return false; // the expected child devnodes have not been created yet
+
+	do {
+		if (!windows_devnode_settled(ctx, priv, child_devinst, depth + 1))
+			return false;
+	} while (CM_Get_Sibling(&child_devinst, child_devinst, 0) == CR_SUCCESS);
+
+	return true;
+}
+
+// The device's session id is its DEVINST (see the GEN pass)
+bool windows_hotplug_device_settled(struct libusb_device *dev)
+{
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
+
+	return windows_devnode_settled(DEVICE_CTX(dev), priv, (DEVINST)dev->session_data, 0);
+}
+
+// Whether composite_open() can open this interface: it collects the HID and
+// WinUSB-like backends found in priv->usb_interface[], and leaves every other
+// entry alone. A path on its own says nothing, since usbccgp creates one per
+// function regardless of the driver that serves it.
+static bool composite_interface_openable(const struct windows_usb_api_backend *apib, int sub_api)
+{
+	switch (apib->id) {
+	case USB_API_HID:
+		return true;
+	case USB_API_WINUSBX:
+		return sub_api != SUB_API_NOTSET;
+	default:
+		return false;
+	}
+}
+
+// Judged from what the scans actually materialized (the same state
+// libusb_open will use), not from live PnP state, which can disagree with
+// the device interface snapshot a scan enumerates.
+enum windows_hotplug_usability windows_hotplug_device_usability(struct libusb_device *dev)
+{
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
+	int i;
+
+	// apib stays USB_API_UNSUPPORTED until the HUB or DEV pass finds the
+	// device interface, which Windows only registers once the driver starts
+	if (priv->path == NULL)
+		return WINDOWS_HOTPLUG_DEVICE_NOT_YET;
+
+	switch (priv->apib->id) {
+	case USB_API_HUB:
+	case USB_API_UNSUPPORTED:
+		// Nothing for libusb to open here, whatever the driver stack does
+		// next: waiting for an interface path would never end
+		return WINDOWS_HOTPLUG_DEVICE_NEVER_USABLE;
+	case USB_API_COMPOSITE:
+	case USB_API_HID:
+		// These expose their functions through per-interface paths, but only
+		// the ones composite_open() can open count: a function served by an
+		// in-box driver gets a path too, and libusb cannot open it.
+		// The functions of a composite device come up one by one, so the
+		// first path is only enough once this scan started after the whole
+		// driver stack had settled: the others would fail to be claimed
+		for (i = 0; i < USB_MAXINTERFACES; i++) {
+			if (priv->usb_interface[i].path != NULL &&
+					composite_interface_openable(priv->usb_interface[i].apib,
+						priv->usb_interface[i].sub_api))
+				return (priv->apib->id == USB_API_HID || priv->settled_observed) ?
+					WINDOWS_HOTPLUG_DEVICE_USABLE : WINDOWS_HOTPLUG_DEVICE_NOT_YET;
+		}
+		return WINDOWS_HOTPLUG_DEVICE_NOT_YET;
+	default:
+		// WinUSB-like APIs operate on the device path itself
+		return WINDOWS_HOTPLUG_DEVICE_USABLE;
+	}
+}
+#endif
+
 /*
  * Determine which interface the given endpoint address belongs to
  */
@@ -561,6 +698,7 @@ static int windows_assign_endpoints(struct libusb_device_handle *dev_handle, uin
 	}
 
 	safe_free(priv->usb_interface[iface].endpoint);
+	priv->usb_interface[iface].nb_endpoints = 0;
 
 	if (if_desc->bNumEndpoints == 0) {
 		usbi_dbg(usbi_handle_ctx(dev_handle), "no endpoints found for interface %u", iface);
@@ -623,10 +761,38 @@ static int get_sub_api(char *driver, int api)
 	return SUB_API_NOTSET;
 }
 
+static int windows_initialize_interface(struct libusb_device_handle *dev_handle, uint8_t interface_number)
+{
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
+	return priv->backend->initialize_interface(dev_handle, interface_number);
+}
+
+static int windows_deinitialize_interface(struct libusb_device_handle *dev_handle, uint8_t interface_number)
+{
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
+	return priv->backend->deinitialize_interface(dev_handle, interface_number);
+}
+
+static bool exclusive_claim_requested(struct libusb_device_handle *dev_handle)
+{
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
+
+	return priv->exclusive_claim;
+}
+
 /*
- * auto-claiming and auto-release helper functions
+ * auto-initialization helper functions
+ *
+ * A control transfer issued before any explicit claim needs a handle to
+ * travel on. Initializing must not go through libusb_claim_interface(), or
+ * the interface would enter dev_handle->claimed_interfaces and a later claim
+ * by the application would short-circuit there, never reaching the driver.
+ * autoinit_count[] is the only record of an auto-initialized interface.
+ *
+ * Lock order is autoinit_lock -> interface_lock; nothing held under
+ * autoinit_lock may re-enter the public API.
  */
-static int auto_claim(struct libusb_transfer *transfer, int *interface_number, int api_type)
+static int auto_initialize(struct libusb_transfer *transfer, int *interface_number, int api_type)
 {
 	struct winusb_device_handle_priv *handle_priv =
 		get_winusb_device_handle_priv(transfer->dev_handle);
@@ -642,52 +808,55 @@ static int auto_claim(struct libusb_transfer *transfer, int *interface_number, i
 		return LIBUSB_ERROR_INVALID_PARAM;
 	}
 
-	usbi_mutex_lock(&autoclaim_lock);
+	if (!usbi_atomic_load(&transfer->dev_handle->dev->attached))
+		return LIBUSB_ERROR_NO_DEVICE;
+
+	usbi_mutex_lock(&autoinit_lock);
 	if (current_interface < 0) { // No serviceable interface was found
-		// Status of the last claim attempt, returned to the caller when the scan
-		// comes up empty: LIBUSB_ERROR_NO_DEVICE for a device that has been
-		// unplugged or re-enumerated, LIBUSB_ERROR_NOT_FOUND when the device
+		// Status of the last initialization attempt, returned to the caller when
+		// the scan comes up empty: LIBUSB_ERROR_NO_DEVICE for a device that has
+		// been unplugged or re-enumerated, LIBUSB_ERROR_NOT_FOUND when the device
 		// exposes no interface of this API type.
-		int claim_status = LIBUSB_ERROR_NOT_FOUND;
+		int init_status = LIBUSB_ERROR_NOT_FOUND;
 
 		for (current_interface = 0; current_interface < USB_MAXINTERFACES; current_interface++) {
-			// Must claim an interface of the same API type
+			// Must initialize an interface of the same API type
 			if (priv->usb_interface[current_interface].apib->id != api_type)
 				continue;
 
-			claim_status = libusb_claim_interface(transfer->dev_handle, current_interface);
-			if (claim_status == LIBUSB_SUCCESS) {
-				usbi_dbg(usbi_transfer_ctx(transfer), "auto-claimed interface %d for control request", current_interface);
-				if (handle_priv->autoclaim_count[current_interface] != 0)
-					usbi_err(usbi_transfer_ctx(transfer), "program assertion failed - autoclaim_count was nonzero");
-				handle_priv->autoclaim_count[current_interface]++;
+			init_status = windows_initialize_interface(transfer->dev_handle, (uint8_t)current_interface);
+			if (init_status == LIBUSB_SUCCESS) {
+				usbi_dbg(usbi_transfer_ctx(transfer), "auto-initialized interface %d for control request", current_interface);
+				if (handle_priv->autoinit_count[current_interface] != 0)
+					usbi_err(usbi_transfer_ctx(transfer), "program assertion failed - autoinit_count was nonzero");
+				handle_priv->autoinit_count[current_interface]++;
 				break;
 			}
 
 			// The device is gone, no other interface is going to fare better
-			if (claim_status == LIBUSB_ERROR_NO_DEVICE) {
+			if (init_status == LIBUSB_ERROR_NO_DEVICE) {
 				current_interface = USB_MAXINTERFACES;
 				break;
 			}
 		}
 		if (current_interface == USB_MAXINTERFACES) {
-			r = claim_status;
-			usbi_err(usbi_transfer_ctx(transfer), "could not auto-claim any interface: %s",
+			r = init_status;
+			usbi_err(usbi_transfer_ctx(transfer), "could not auto-initialize any interface: %s",
 				libusb_error_name(r));
 		}
 	} else {
-		// If we have a valid interface that was autoclaimed, we must increment
-		// its autoclaim count so that we can prevent an early release.
-		if (handle_priv->autoclaim_count[current_interface] != 0)
-			handle_priv->autoclaim_count[current_interface]++;
+		// If we have a valid interface that was auto-initialized, we must
+		// increment its count so that we can prevent an early teardown.
+		if (handle_priv->autoinit_count[current_interface] != 0)
+			handle_priv->autoinit_count[current_interface]++;
 	}
-	usbi_mutex_unlock(&autoclaim_lock);
+	usbi_mutex_unlock(&autoinit_lock);
 
 	*interface_number = current_interface;
 	return r;
 }
 
-static void auto_release(struct usbi_transfer *itransfer)
+static void auto_deinitialize(struct usbi_transfer *itransfer)
 {
 	struct winusb_transfer_priv *transfer_priv = get_winusb_transfer_priv(itransfer);
 	struct libusb_transfer *transfer = usbi_transfer_to_libusb_transfer(itransfer);
@@ -695,19 +864,21 @@ static void auto_release(struct usbi_transfer *itransfer)
 	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
 	int r;
 
-	usbi_mutex_lock(&autoclaim_lock);
-	if (handle_priv->autoclaim_count[transfer_priv->interface_number] > 0) {
-		handle_priv->autoclaim_count[transfer_priv->interface_number]--;
-		if (handle_priv->autoclaim_count[transfer_priv->interface_number] == 0) {
-			r = libusb_release_interface(dev_handle, transfer_priv->interface_number);
+	usbi_mutex_lock(&autoinit_lock);
+	if (handle_priv->autoinit_count[transfer_priv->interface_number] > 0) {
+		handle_priv->autoinit_count[transfer_priv->interface_number]--;
+		if (handle_priv->autoinit_count[transfer_priv->interface_number] == 0) {
+			// libusb_release_interface() would reject an interface that
+			// was never claimed.
+			r = windows_deinitialize_interface(dev_handle, transfer_priv->interface_number);
 			if (r == LIBUSB_SUCCESS)
-				usbi_dbg(usbi_itransfer_ctx(itransfer), "auto-released interface %d", transfer_priv->interface_number);
+				usbi_dbg(usbi_itransfer_ctx(itransfer), "auto-deinitialized interface %d", transfer_priv->interface_number);
 			else
-				usbi_dbg(usbi_itransfer_ctx(itransfer), "failed to auto-release interface %d (%s)",
+				usbi_dbg(usbi_itransfer_ctx(itransfer), "failed to auto-deinitialize interface %d (%s)",
 					transfer_priv->interface_number, libusb_error_name((enum libusb_error)r));
 		}
 	}
-	usbi_mutex_unlock(&autoclaim_lock);
+	usbi_mutex_unlock(&autoinit_lock);
 }
 
 /*
@@ -730,8 +901,8 @@ static int winusb_init(struct libusb_context *ctx)
 				usb_api_backend[i].designation);
 	}
 
-	// We need a lock for proper auto-release
-	usbi_mutex_init(&autoclaim_lock);
+	// We need a lock for proper auto-deinitialization
+	usbi_mutex_init(&autoinit_lock);
 
 	return LIBUSB_SUCCESS;
 }
@@ -806,8 +977,9 @@ static void reap_orphaned_requests(struct libusb_context *ctx)
 
 struct hub_timeout_backoff {
 	struct list_head list;	// linkage in hub_timeout_backoffs
-	ULONGLONG expiry;	// GetTickCount64() time after which init may be retried
-	// the NUL-terminated device instance ID immediately follows the struct
+	ULONGLONG expiry;	// GetTickCount64() time after which requests may be retried
+	// the NUL-terminated key immediately follows the struct: a device instance
+	// ID, or a hub port (see find_dev_port_number_by_descriptor())
 };
 
 static usbi_mutex_static_t hub_timeout_backoffs_lock = USBI_MUTEX_INITIALIZER;
@@ -866,7 +1038,7 @@ static void hub_timeout_backoff_arm(struct libusb_context *ctx, const char *dev_
 		backoff->expiry = GetTickCount64() + HUB_IOCTL_RETRY_BACKOFF_MS;
 	usbi_mutex_static_unlock(&hub_timeout_backoffs_lock);
 
-	usbi_warn(ctx, "not retrying initialization of '%s' for the next %d ms", dev_id, HUB_IOCTL_RETRY_BACKOFF_MS);
+	usbi_warn(ctx, "not retrying hub requests for '%s' for the next %d ms", dev_id, HUB_IOCTL_RETRY_BACKOFF_MS);
 }
 
 static void hub_timeout_backoff_clear(const char *dev_id)
@@ -989,7 +1161,7 @@ static void winusb_exit(struct libusb_context *ctx)
 {
 	int i;
 
-	usbi_mutex_destroy(&autoclaim_lock);
+	usbi_mutex_destroy(&autoinit_lock);
 
 	for (i = 0; i < USB_API_MAX; i++) {
 		if (usb_api_backend[i].exit)
@@ -1578,13 +1750,14 @@ static int init_device(struct libusb_device *dev, struct libusb_device *parent_d
 	return LIBUSB_SUCCESS;
 }
 
-static bool get_dev_port_number(HDEVINFO dev_info, SP_DEVINFO_DATA *dev_info_data, DWORD *port_nr)
+static bool get_dev_port_number(struct libusb_device *dev, HDEVINFO dev_info, SP_DEVINFO_DATA *dev_info_data, struct libusb_device *parent_dev, DWORD *port_nr)
 {
 	char buffer[MAX_KEY_LENGTH];
 	DWORD size;
 	const char *start = NULL;
 	char *end = NULL;
 	long long port;
+	bool address_is_port;
 
 	// First try SPDRP_LOCATION_INFORMATION, which returns a REG_SZ. The string *may* have a format
 	// similar to "Port_#0002.Hub_#000D", in which case we can extract the port number. However, we
@@ -1628,11 +1801,28 @@ static bool get_dev_port_number(HDEVINFO dev_info, SP_DEVINFO_DATA *dev_info_dat
 		}
 	}
 
-	// Lastly, try SPDRP_ADDRESS, which returns a REG_DWORD. The address *may* be the port number,
-	// which is true for the Microsoft driver but may not be true for other drivers. However, we
-	// have no other options here but to accept what it returns.
-	return pSetupDiGetDeviceRegistryPropertyA(dev_info, dev_info_data, SPDRP_ADDRESS,
+	// Next try SPDRP_ADDRESS, which returns a REG_DWORD. The address *may* be the port number,
+	// which is true for the Microsoft driver but may not be true for other drivers.
+	address_is_port = pSetupDiGetDeviceRegistryPropertyA(dev_info, dev_info_data, SPDRP_ADDRESS,
 			NULL, (PBYTE)port_nr, sizeof(*port_nr), &size) && (size == sizeof(*port_nr));
+
+	// Lastly, ask the parent hub which of its ports carries this device. Some hub drivers
+	// (notably virtual ones) store an unrelated instance number in SPDRP_ADDRESS, so prefer
+	// a positive descriptor match over it when we can get one. SPDRP_ADDRESS is unreliable
+	// rather than useless, so hand it over as the first port to check.
+	if (parent_dev != NULL) {
+		DWORD capabilities;
+		// Ignore a mismatch only if Windows reports a location-based instance ID.
+		bool reject_serial_mismatch = !pSetupDiGetDeviceRegistryPropertyA(dev_info, dev_info_data, SPDRP_CAPABILITIES,
+				NULL, (PBYTE)&capabilities, sizeof(capabilities), &size)
+			|| (size != sizeof(capabilities)) || (capabilities & CM_DEVCAP_UNIQUEID);
+
+		if (find_dev_port_number_by_descriptor(dev, parent_dev,
+				address_is_port ? *port_nr : 0, reject_serial_mismatch, port_nr))
+			return true;
+	}
+
+	return address_is_port;
 }
 
 static int enumerate_hcd_root_hub(struct libusb_context *ctx, const char *dev_id,
@@ -2287,16 +2477,15 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 						bus_number++;
 					}
 
-					if (strcmp(priv->dev_id, dev_id) != 0) {
-						usbi_dbg(ctx, "device instance ID for session [%lX] changed", session_id);
-						usbi_detach_device(dev); // usbi_detach_device is equivalent do usbi_disconnect_device but for the firing of LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT
-						libusb_unref_device(dev);
-						goto alloc_device;
-					}
-					if (!usbi_guid_equal(&priv->class_guid, &dev_info_data.ClassGuid)) {
-						usbi_dbg(ctx, "device class GUID for session [%lX] changed", session_id);
-						usbi_detach_device(dev); // usbi_detach_device is equivalent do usbi_disconnect_device but for the firing of LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT
-						libusb_unref_device(dev);
+					if (strcmp(priv->dev_id, dev_id) != 0 ||
+							!usbi_guid_equal(&priv->class_guid, &dev_info_data.ClassGuid)) {
+						usbi_dbg(ctx, "device instance ID or class GUID for session [%lX] changed", session_id);
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+						windows_remove_device(dev);
+#else
+						usbi_detach_device(dev);
+#endif
+						libusb_unref_device(dev); // the ref taken by the session lookup
 						goto alloc_device;
 					}
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
@@ -2344,7 +2533,9 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 				case USB_API_HUB:
 					parent_dev = get_ancestor(ctx, dev_info_data.DevInst, NULL);
 					if (parent_dev == NULL) {
-						if (!get_dev_port_number(*dev_info, &dev_info_data, &hub_port_nr) || hub_port_nr == 0) {
+						// parent_dev is NULL here, so this is a registry-only lookup:
+						// with no parent hub to interrogate there is nothing to match against.
+						if (!get_dev_port_number(dev, *dev_info, &dev_info_data, NULL, &hub_port_nr) || hub_port_nr == 0) {
 							if (bus_number == UINT8_MAX) {
 								usbi_warn(ctx, "program assertion failed - found more than %u buses, skipping the rest", UINT8_MAX);
 								break;
@@ -2395,10 +2586,18 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 					libusb_unref_device(parent_dev);
 					r = LIBUSB_SUCCESS;
 				} else {
-					if (!get_dev_port_number(*dev_info, &dev_info_data, &port_nr))
+					if (!get_dev_port_number(dev, *dev_info, &dev_info_data, parent_dev, &port_nr))
 						usbi_warn(ctx, "could not retrieve port number for device '%s': %s", dev_id, windows_error_str(0));
 					r = init_device(dev, parent_dev, (uint8_t)port_nr, dev_info_data.DevInst);
 					usbi_mutex_unlock(&priv->interface_lock);
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+					// Withhold DEVICE_ARRIVED until the scan proves the
+					// device usable (windows_resolve_pending_announcements)
+					if (r == LIBUSB_SUCCESS) {
+						priv->announce_pending = true;
+						priv->pending_since = GetTickCount();
+					}
+#endif
 				}
 				if (r == LIBUSB_SUCCESS) {
 					// Append device to the list of discovered devices
@@ -2601,6 +2800,407 @@ static int usbi_utf16le_to_utf8(uint8_t const *src, int src_length, char *dst, i
     }
 
     return count;
+}
+
+/*
+ * Read the serial number of the device sitting on connection_index of an already
+ * open hub, converted to UTF-8 and to the form it has in a device instance ID.
+ * Returns false if the device has no serial number or does not answer the requests.
+ *
+ * This deliberately goes through the hub rather than through the device itself,
+ * so it works whatever driver is bound to the device and needs no open handle.
+ *
+ * These requests reach the device on its control pipe and can therefore time out.
+ * *timed_out is set in that case so the caller can abandon the port scan instead
+ * of paying the timeout once per remaining port.
+ */
+static bool get_port_serial_number(struct libusb_context *ctx, HANDLE hub_handle,
+	ULONG connection_index, uint8_t string_idx, char *serial, int serial_len,
+	bool *timed_out)
+{
+	struct string_descriptor_req_s sd;
+	const DWORD size = (DWORD)sizeof(sd);
+	DWORD ret_size;
+	int str_len;
+
+	if (string_idx == 0 || serial_len <= 0)
+		return false;
+
+	// The result is compared against the serial number Windows itself put in the
+	// device instance ID, and Windows always asks for it with LANGID 0x0409. Using
+	// the device's first LANGID instead would read a different string on a device
+	// whose primary language is another one, and the comparison would never match.
+	memset(&sd, 0, sizeof(sd));
+	sd.req.ConnectionIndex = connection_index;
+	sd.req.SetupPacket.bmRequest = LIBUSB_ENDPOINT_IN;
+	sd.req.SetupPacket.bRequest = LIBUSB_REQUEST_GET_DESCRIPTOR;
+	sd.req.SetupPacket.wValue = (LIBUSB_DT_STRING << 8) | string_idx;
+	sd.req.SetupPacket.wIndex = 0x0409;
+	sd.req.SetupPacket.wLength = (USHORT)sizeof(sd.desc);
+
+	if (!hub_device_io_control(ctx, hub_handle, IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, &sd, size,
+		&sd, size, &ret_size)) {
+		*timed_out = (GetLastError() == ERROR_SEM_TIMEOUT);
+		return false;
+	}
+
+	if (sd.desc.bDescriptorType != LIBUSB_DT_STRING || sd.desc.bLength <= 2)
+		return false;
+
+	// A short reply provides no serial number. Clamping it to what arrived would turn
+	// a truncated descriptor into a prefix that can match another device's shorter
+	// serial number and select the wrong port.
+	if ((sd.desc.bLength & 1) || (sd.desc.bLength > sizeof(sd.desc))
+		|| (ret_size < offsetof(struct string_descriptor_req_s, desc) + sd.desc.bLength))
+		return false;
+
+	str_len = sd.desc.bLength - 2;
+
+	usbi_utf16le_to_utf8(sd.desc.bString, str_len, serial, serial_len);
+
+	// usbi_utf16le_to_utf8() only writes a terminator when the converted string
+	// is strictly shorter than the buffer: filling it exactly leaves both its
+	// terminating and its truncating branch unreached. Do not rely on it for one.
+	serial[serial_len - 1] = '\0';
+
+	// A space is not allowed in a device instance ID. Expect an underscore in its place,
+	// otherwise such a device would not match its own ID.
+	for (char *p = strchr(serial, ' '); p != NULL; p = strchr(p, ' '))
+		*p = '_';
+
+	// An empty serial number tells devices apart no better than none at all.
+	return serial[0] != '\0';
+}
+
+/*
+ * Fetch the connection information for one port of an already open hub.
+ *
+ * *timed_out reports whether a failure was a timeout, which lets the caller give
+ * up on the remaining ports instead of paying the timeout once for each of them.
+ */
+static bool get_port_connection_info(struct libusb_context *ctx, HANDLE hub_handle,
+	ULONG connection_index, USB_NODE_CONNECTION_INFORMATION_EX *conn_info, bool *timed_out)
+{
+	DWORD size;
+
+	memset(conn_info, 0, sizeof(*conn_info));
+	conn_info->ConnectionIndex = connection_index;
+	// coverity[tainted_data_argument]
+	if (!hub_device_io_control(ctx, hub_handle, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
+		conn_info, sizeof(*conn_info), conn_info, sizeof(*conn_info), &size)) {
+		*timed_out = (GetLastError() == ERROR_SEM_TIMEOUT);
+		return false;
+	}
+
+	// A connected port whose device descriptor is unusable cannot be matched. Report
+	// it as unreadable rather than as an empty or mismatching port, so the caller
+	// treats the scan as incomplete. A short reply leaves the zeroed status looking
+	// like an empty port, hence the size check.
+	if (size < offsetof(USB_NODE_CONNECTION_INFORMATION_EX, ConnectionStatus)
+			+ sizeof(conn_info->ConnectionStatus))
+		return false;
+
+	return (conn_info->ConnectionStatus != DeviceConnected)
+		|| ((conn_info->DeviceDescriptor.bLength == LIBUSB_DT_DEVICE_SIZE)
+			&& (conn_info->DeviceDescriptor.bDescriptorType == LIBUSB_DT_DEVICE));
+}
+
+// True when a device is connected to this port and reports the given VID/PID.
+// get_port_connection_info() has already validated the device descriptor.
+static bool port_carries_ids(const USB_NODE_CONNECTION_INFORMATION_EX *conn_info,
+	uint16_t vid, uint16_t pid)
+{
+	return (conn_info->ConnectionStatus == DeviceConnected)
+		&& (conn_info->DeviceDescriptor.idVendor == vid)
+		&& (conn_info->DeviceDescriptor.idProduct == pid);
+}
+
+/*
+ * Determine the hub port number of a device by asking its parent hub what is
+ * connected to each of its ports, and matching that against the VID/PID (and,
+ * when several ports carry the same VID/PID, the serial number) encoded in the
+ * device instance ID.
+ *
+ * This is the last resort of get_dev_port_number(): SPDRP_ADDRESS only holds the
+ * port number for the Microsoft hub driver, and some third-party (notably
+ * virtual) hub drivers report an unrelated instance number there instead.
+ *
+ * The caller holds priv->interface_lock. Use the parent hub for control requests
+ * to preserve the autoinit_lock -> interface_lock order in auto_initialize().
+ *
+ * The scan walks every port of the hub, so it also queries devices other than the
+ * one being enumerated, any of which may have a wedged control pipe. Each request
+ * is bounded by hub_device_io_control(), and the first timeout abandons the scan
+ * so the cost stays at one timeout rather than one per remaining port. The port
+ * that timed out then gets the same backoff init_device() gives a device: every
+ * scan of this hub, whichever device it is for, skips the port until it expires.
+ * A timeout of the hub node query backs off the hub as a whole, since otherwise
+ * every child that needs this fallback repeats it.
+ *
+ * hint_port is the port SPDRP_ADDRESS reported, or 0 when it reported nothing
+ * usable. It is checked before the sweep, since it is usually correct.
+ *
+ * reject_serial_mismatch refuses a lone VID/PID match whose port returns another
+ * serial number. Clear it only when Windows is known to have synthesised the
+ * instance ID, which never equals the serial number of its own device.
+ *
+ * *port_nr is only written when an unambiguous match is found, in which case
+ * true is returned. Neither dev nor parent_dev is modified.
+ */
+static bool find_dev_port_number_by_descriptor(struct libusb_device *dev,
+	struct libusb_device *parent_dev, DWORD hint_port, bool reject_serial_mismatch, DWORD *port_nr)
+{
+	struct libusb_context *ctx = DEVICE_CTX(dev);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
+	struct winusb_device_priv *parent_priv = (struct winusb_device_priv *)usbi_get_device_priv(parent_dev);
+	USB_NODE_CONNECTION_INFORMATION_EX conn_info;
+	USB_NODE_INFORMATION hub_info;
+	HANDLE hub_handle;
+	const char *str;
+	const char *dev_id_serial;
+	unsigned long vid, pid;
+	unsigned int port, num_ports;
+	unsigned int vid_pid_matches = 0;
+	DWORD vid_pid_port = 0;
+	DWORD size;
+	bool serial_matched = false;
+	bool serial_mismatch = false;
+	bool scan_incomplete = false;
+	bool unidentified_port_seen = false;
+	// Backoff keys: "<hub instance ID> ports" for the hub node query, and
+	// "<hub instance ID> port <n>" for one port. A device instance ID cannot
+	// contain a space, so a key never matches the entry of a device.
+	char hub_key[MAX_PATH_LENGTH + sizeof(" ports")];
+	char port_key[MAX_PATH_LENGTH + sizeof(" port 255")];
+
+	// Only a hub can be asked about its ports.
+	if (parent_priv->apib->id != USB_API_HUB)
+		return false;
+
+	// A hub whose node query recently timed out is not asked again: every child
+	// that needs this fallback would otherwise repeat the same timeout, and
+	// init_device() may fail before arming the device's own backoff.
+	snprintf(hub_key, sizeof(hub_key), "%s ports", parent_priv->dev_id);
+	if (hub_timeout_backoff_active(hub_key))
+		return false;
+
+	// A device whose hub IOCTLs recently timed out will be skipped by init_device()
+	// anyway, so scanning the whole hub on its behalf would be wasted work - and the
+	// scan is far more expensive than the single request that armed the backoff.
+	if (hub_timeout_backoff_active(priv->dev_id))
+		return false;
+
+	// Extract the IDs the device is known by, e.g. "USB\VID_046D&PID_C52B\...".
+	str = strstr(priv->dev_id, "VID_");
+	if (str == NULL)
+		return false;
+	vid = strtoul(str + 4, NULL, 16);
+
+	str = strstr(priv->dev_id, "PID_");
+	if (str == NULL)
+		return false;
+	pid = strtoul(str + 4, NULL, 16);
+
+	if (vid == 0 || vid > UINT16_MAX || pid > UINT16_MAX)
+		return false;
+
+	// The instance ID ends with the serial number when the device reports a usable one,
+	// e.g. "USB\VID_0403&PID_6001\A6008isP". Otherwise (no serial number, one with a
+	// character Windows rejects, or IgnoreHWSerNum set) Windows synthesises it. A match
+	// needs no special case: no device reports a synthesised ID as its serial number,
+	// so it cannot select a port. Filtering on '&' would only discard the real serial
+	// numbers that legitimately contain one. A mismatch does need one: reject_serial_mismatch.
+	dev_id_serial = strrchr(priv->dev_id, '\\');
+	if (dev_id_serial != NULL) {
+		dev_id_serial++;
+		if (*dev_id_serial == '\0')
+			dev_id_serial = NULL;
+	}
+
+	// Opened with FILE_FLAG_OVERLAPPED so the requests issued on this handle can be
+	// bounded by a timeout (see hub_device_io_control())
+	hub_handle = CreateFileA(parent_priv->path, GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+	if (hub_handle == INVALID_HANDLE_VALUE) {
+		usbi_info(ctx, "could not open hub %s: %s", parent_priv->path, windows_error_str(0));
+		return false;
+	}
+
+	memset(&hub_info, 0, sizeof(hub_info));
+	hub_info.NodeType = UsbHub;
+	if (!hub_device_io_control(ctx, hub_handle, IOCTL_USB_GET_NODE_INFORMATION, &hub_info, sizeof(hub_info),
+		&hub_info, sizeof(hub_info), &size)) {
+		DWORD error = GetLastError();	// CloseHandle() may clobber it
+		usbi_info(ctx, "could not get node information for hub %s: %s",
+			parent_priv->path, windows_error_str(error));
+		if (error == ERROR_SEM_TIMEOUT)
+			hub_timeout_backoff_arm(ctx, hub_key);
+		CloseHandle(hub_handle);
+		return false;
+	}
+
+	if (hub_info.NodeType != UsbHub) {
+		CloseHandle(hub_handle);
+		return false;
+	}
+
+	num_ports = hub_info.u.HubInformation.HubDescriptor.bNumberOfPorts;
+
+	// SPDRP_ADDRESS is unreliable, not useless: when it does hold the port number,
+	// checking it first settles the lookup in two requests instead of one per port,
+	// and correspondingly narrows the window in which an unrelated device on this
+	// hub can stall the enumeration of this one.
+	//
+	// Only a serial number match is accepted here: a VID/PID match on one port cannot
+	// rule out an identical twin elsewhere, so without a serial number the sweep decides.
+	if (hint_port != 0 && hint_port <= num_ports) {
+		bool timed_out = false;
+		char serial[MAX_USB_STRING_LENGTH];
+
+		snprintf(port_key, sizeof(port_key), "%s port %lu", parent_priv->dev_id, (unsigned long)hint_port);
+		if (!hub_timeout_backoff_active(port_key)
+			&& get_port_connection_info(ctx, hub_handle, (ULONG)hint_port, &conn_info, &timed_out)
+			&& port_carries_ids(&conn_info, (uint16_t)vid, (uint16_t)pid)
+			&& dev_id_serial != NULL
+			&& get_port_serial_number(ctx, hub_handle, (ULONG)hint_port,
+				conn_info.DeviceDescriptor.iSerialNumber, serial,
+				(int)sizeof(serial), &timed_out)
+			&& _stricmp(serial, dev_id_serial) == 0) {
+			*port_nr = hint_port;
+			CloseHandle(hub_handle);
+			usbi_dbg(ctx, "confirmed device '%s' on port %lu of hub %s reported by SPDRP_ADDRESS",
+				priv->dev_id, (unsigned long)hint_port, parent_priv->path);
+			return true;
+		}
+
+		// Like the sweep, stop at the first timeout so a lookup costs at most one.
+		if (timed_out) {
+			usbi_warn(ctx, "port %lu of hub %s timed out, not scanning for '%s'",
+				(unsigned long)hint_port, parent_priv->path, priv->dev_id);
+			hub_timeout_backoff_arm(ctx, port_key);
+			CloseHandle(hub_handle);
+			return false;
+		}
+	}
+
+	for (port = 1; port <= num_ports; port++) {
+		bool timed_out = false;
+
+		// A port in backoff is not asked again. It counts as unreadable, like a
+		// failed query, so a lone match elsewhere does not pass for unique.
+		snprintf(port_key, sizeof(port_key), "%s port %u", parent_priv->dev_id, port);
+		if (hub_timeout_backoff_active(port_key)) {
+			scan_incomplete = true;
+			continue;
+		}
+
+		if (!get_port_connection_info(ctx, hub_handle, (ULONG)port, &conn_info, &timed_out)) {
+			if (timed_out) {
+				usbi_warn(ctx, "port %u of hub %s timed out, abandoning the scan for '%s'",
+					port, parent_priv->path, priv->dev_id);
+				hub_timeout_backoff_arm(ctx, port_key);
+				scan_incomplete = true;
+				break;
+			}
+			// Nothing could be read from this port, so it may be holding this very
+			// device just as a port in a failure state might. Skipping it silently
+			// would let a lone match elsewhere pass for unique.
+			scan_incomplete = true;
+			continue;
+		}
+
+		// A port that is neither empty nor properly connected may be hiding this very
+		// device: nothing usable can be read from it, so it cannot take part in the
+		// match, and its existence means the ports that did match are not necessarily
+		// the only candidates. DeviceEnumerating and DeviceReset count here too. They
+		// are transient, but a wrong port taken during one is not: init_device() caches
+		// it and no later scan revisits an initialized device. Declining instead leaves
+		// SPDRP_ADDRESS in play, which is either right or fails initialization outright,
+		// and a failed initialization is retried on the next enumeration.
+		if ((conn_info.ConnectionStatus != DeviceConnected)
+			&& (conn_info.ConnectionStatus != NoDeviceConnected))
+			unidentified_port_seen = true;
+
+		if (!port_carries_ids(&conn_info, (uint16_t)vid, (uint16_t)pid))
+			continue;
+
+		vid_pid_matches++;
+		vid_pid_port = (DWORD)port;
+
+		// Several ports can carry the same VID/PID, so when the instance ID gives us a
+		// serial number, use it to single out the right one. Not every device answers a
+		// string descriptor request through its hub, so treat this as a bonus rather
+		// than a requirement and keep counting VID/PID matches either way.
+		if (dev_id_serial != NULL) {
+			char serial[MAX_USB_STRING_LENGTH];
+
+			if (get_port_serial_number(ctx, hub_handle, (ULONG)port,
+					conn_info.DeviceDescriptor.iSerialNumber, serial, (int)sizeof(serial),
+					&timed_out)) {
+				if (_stricmp(serial, dev_id_serial) == 0) {
+					serial_matched = true;
+					break;
+				}
+				serial_mismatch = reject_serial_mismatch;
+			} else if (timed_out) {
+				usbi_warn(ctx, "serial number request on port %u of hub %s timed out, abandoning the scan for '%s'",
+					port, parent_priv->path, priv->dev_id);
+				hub_timeout_backoff_arm(ctx, port_key);
+				scan_incomplete = true;
+				break;
+			}
+		}
+	}
+
+	CloseHandle(hub_handle);
+
+	// A serial number match is trusted even if the scan was cut short. Known limit: when
+	// identical devices share one serial number, this is the first port that carries it.
+	if (serial_matched) {
+		*port_nr = vid_pid_port;
+		usbi_dbg(ctx, "matched device '%s' to port %lu of hub %s by serial number",
+			priv->dev_id, (unsigned long)vid_pid_port, parent_priv->path);
+		return true;
+	}
+
+	// Uniqueness, on the other hand, is only meaningful over a complete scan: a port
+	// that was never reached could hold the same VID/PID.
+	if (scan_incomplete)
+		return false;
+
+	// The lone match may be a twin: this device may have been unplugged after SetupAPI
+	// listed it. Taking that port would then cache the twin under its name.
+	if (vid_pid_matches == 1 && serial_mismatch) {
+		usbi_dbg(ctx, "port %lu of hub %s has the VID/PID of device '%s' but another serial number",
+			(unsigned long)vid_pid_port, parent_priv->path, priv->dev_id);
+		return false;
+	}
+
+	// A single VID/PID match is unambiguous only if every port could be identified.
+	// A port that could not be may hold this device while the lone match is an
+	// identical twin elsewhere on the hub, and taking it would hand back the twin's
+	// port - the guess this lookup exists to avoid. That holds whether or not the
+	// instance ID carries a serial number, so the count is only trusted over a hub
+	// that was read in full.
+	if (vid_pid_matches == 1 && !unidentified_port_seen) {
+		*port_nr = vid_pid_port;
+		usbi_dbg(ctx, "matched device '%s' to port %lu of hub %s by VID/PID",
+			priv->dev_id, (unsigned long)vid_pid_port, parent_priv->path);
+		return true;
+	}
+
+	if (vid_pid_matches == 1)
+		usbi_dbg(ctx, "not trusting the lone VID/PID match for device '%s' on hub %s: "
+			"a port that could not be identified may be holding it",
+			priv->dev_id, parent_priv->path);
+
+	// Two identical devices on the same hub with no usable serial number are
+	// indistinguishable. Rather than guess, leave *port_nr alone and let the caller
+	// fall back to SPDRP_ADDRESS.
+	if (vid_pid_matches > 1)
+		usbi_dbg(ctx, "found %u ports matching device '%s' on hub %s, cannot tell them apart",
+			vid_pid_matches, priv->dev_id, parent_priv->path);
+
+	return false;
 }
 
 /*
@@ -2921,24 +3521,65 @@ static int winusb_set_configuration(struct libusb_device_handle *dev_handle, uin
 	return r;
 }
 
-static int winusb_claim_interface(struct libusb_device_handle *dev_handle, uint8_t iface)
+static int winusb_initialize_interface(struct libusb_device_handle *dev_handle, uint8_t iface)
 {
 	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
 	int r;
 
-	CHECK_SUPPORTED_API(priv->apib, claim_interface);
+	CHECK_SUPPORTED_API(priv->apib, initialize_interface);
 
 	usbi_mutex_lock(&priv->interface_lock);
 
 	safe_free(priv->usb_interface[iface].endpoint);
 	priv->usb_interface[iface].nb_endpoints = 0;
 
-	r = priv->apib->claim_interface(SUB_API_NOTSET, dev_handle, iface);
+	r = priv->apib->initialize_interface(SUB_API_NOTSET, dev_handle, iface);
 
 	if (r == LIBUSB_SUCCESS)
 		r = windows_assign_endpoints(dev_handle, iface, 0);
 
 	usbi_mutex_unlock(&priv->interface_lock);
+
+	return r;
+}
+
+static int winusb_deinitialize_interface(struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	int r;
+
+	CHECK_SUPPORTED_API(priv->apib, deinitialize_interface);
+
+	usbi_mutex_lock(&priv->interface_lock);
+	r = priv->apib->deinitialize_interface(SUB_API_NOTSET, dev_handle, iface);
+	usbi_mutex_unlock(&priv->interface_lock);
+
+	return r;
+}
+
+static int winusb_claim_interface(struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
+	int r;
+
+	CHECK_SUPPORTED_API(priv->apib, claim_interface);
+
+	// Serialize against auto_deinitialize() and take over any pending
+	// auto-initialization of this interface.
+	usbi_mutex_lock(&autoinit_lock);
+	usbi_mutex_lock(&priv->interface_lock);
+
+	r = priv->apib->claim_interface(SUB_API_NOTSET, dev_handle, iface);
+
+	if (r == LIBUSB_SUCCESS)
+		r = windows_assign_endpoints(dev_handle, iface, 0);
+
+	if (r == LIBUSB_SUCCESS)
+		handle_priv->autoinit_count[iface] = 0;
+
+	usbi_mutex_unlock(&priv->interface_lock);
+	usbi_mutex_unlock(&autoinit_lock);
 
 	return r;
 }
@@ -2951,9 +3592,6 @@ static int winusb_set_interface_altsetting(struct libusb_device_handle *dev_hand
 	CHECK_SUPPORTED_API(priv->apib, set_interface_altsetting);
 
 	usbi_mutex_lock(&priv->interface_lock);
-
-	safe_free(priv->usb_interface[iface].endpoint);
-	priv->usb_interface[iface].nb_endpoints = 0;
 
 	r = priv->apib->set_interface_altsetting(SUB_API_NOTSET, dev_handle, iface, altsetting);
 
@@ -3028,8 +3666,8 @@ static void winusb_clear_transfer_priv(struct usbi_transfer *itransfer)
 
 	safe_free(transfer_priv->iso_context);
 
-	// When auto claim is in use, attempt to release the auto-claimed interface
-	auto_release(itransfer);
+	// When auto-initialization is in use, attempt to undo it
+	auto_deinitialize(itransfer);
 }
 
 static int winusb_submit_transfer(struct usbi_transfer *itransfer)
@@ -3145,6 +3783,8 @@ const struct windows_backend winusb_backend = {
 	winusb_get_config_descriptor_by_value,
 	winusb_get_configuration,
 	winusb_set_configuration,
+	winusb_initialize_interface,
+	winusb_deinitialize_interface,
 	winusb_claim_interface,
 	winusb_release_interface,
 	winusb_set_interface_altsetting,
@@ -3181,6 +3821,8 @@ const struct windows_usb_api_backend usb_api_backend[USB_API_MAX] = {
 		NULL,	/* open */
 		NULL,	/* close */
 		NULL,	/* configure_endpoints */
+		NULL,	/* initialize_interface */
+		NULL,	/* deinitialize_interface */
 		NULL,	/* claim_interface */
 		NULL,	/* set_interface_altsetting */
 		NULL,	/* release_interface */
@@ -3205,6 +3847,8 @@ const struct windows_usb_api_backend usb_api_backend[USB_API_MAX] = {
 		NULL,	/* open */
 		NULL,	/* close */
 		NULL,	/* configure_endpoints */
+		NULL,	/* initialize_interface */
+		NULL,	/* deinitialize_interface */
 		NULL,	/* claim_interface */
 		NULL,	/* set_interface_altsetting */
 		NULL,	/* release_interface */
@@ -3229,6 +3873,8 @@ const struct windows_usb_api_backend usb_api_backend[USB_API_MAX] = {
 		composite_open,
 		composite_close,
 		NULL,	/* configure_endpoints */
+		composite_initialize_interface,
+		composite_deinitialize_interface,
 		composite_claim_interface,
 		composite_set_interface_altsetting,
 		composite_release_interface,
@@ -3253,6 +3899,8 @@ const struct windows_usb_api_backend usb_api_backend[USB_API_MAX] = {
 		winusbx_open,
 		winusbx_close,
 		winusbx_configure_endpoints,
+		winusbx_initialize_interface,
+		winusbx_deinitialize_interface,
 		winusbx_claim_interface,
 		winusbx_set_interface_altsetting,
 		winusbx_release_interface,
@@ -3277,6 +3925,8 @@ const struct windows_usb_api_backend usb_api_backend[USB_API_MAX] = {
 		hid_open,
 		hid_close,
 		NULL,	/* configure_endpoints */
+		hid_initialize_interface,
+		hid_deinitialize_interface,
 		hid_claim_interface,
 		hid_set_interface_altsetting,
 		hid_release_interface,
@@ -3404,6 +4054,10 @@ cleanup_winusb:
 
 			// Optional device reset support
 			libusbK_Set(sub_api, ResetDevice, false);
+
+			// Optional: absent from WinUSB and from older libusbK DLLs
+			libusbK_Set(sub_api, ClaimInterface, false);
+			libusbK_Set(sub_api, ReleaseInterface, false);
 
 			WinUSBX[sub_api].hDll = hlibusbK;
 		}
@@ -3612,7 +4266,7 @@ static int winusbx_configure_endpoints(int sub_api, struct libusb_device_handle 
 	return LIBUSB_SUCCESS;
 }
 
-static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
 {
 	struct libusb_context *ctx = usbi_handle_ctx(dev_handle);
 	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
@@ -3641,7 +4295,7 @@ static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev
 	    (!is_associated_interface || (iface==priv->usb_interface[iface].first_associated_interface))) {
 		// composite device (independent interfaces) or interface 0
 
-		// This interface may already have been auto-claimed as the first
+		// This interface may already have been auto-initialized as the first
 		// interface while another interface was claimed before it. Calling
 		// Initialize() again on the same handle would overwrite and leak the
 		// existing api_handle (the one any associated interface was derived
@@ -3721,14 +4375,14 @@ static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev
 		// For all other interfaces, use GetAssociatedInterface()
 		winusb_handle = handle_priv->interface_handle[initialized_iface].api_handle;
 		// It is a requirement for multiple interface devices on Windows that, to you
-		// must first claim the first interface before you claim the others
+		// must first initialize the first interface before you initialize the others
 		if (!HANDLE_VALID(winusb_handle)) {
 			file_handle = handle_priv->interface_handle[initialized_iface].dev_handle;
 			if (WinUSBX[sub_api].Initialize(file_handle, &winusb_handle)) {
 				handle_priv->interface_handle[initialized_iface].api_handle = winusb_handle;
-				usbi_warn(ctx, "auto-claimed interface %u (required to claim %u with WinUSB)", initialized_iface, iface);
+				usbi_warn(ctx, "auto-initialized interface %u (required to initialize %u with WinUSB)", initialized_iface, iface);
 			} else {
-				usbi_warn(ctx, "failed to auto-claim interface %u (required to claim %u with WinUSB): %s",
+				usbi_warn(ctx, "failed to auto-initialize interface %u (required to initialize %u with WinUSB): %s",
 						initialized_iface, iface, windows_error_str(0));
 				return LIBUSB_ERROR_ACCESS;
 			}
@@ -3741,17 +4395,81 @@ static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev
 				return LIBUSB_ERROR_NOT_FOUND;
 			case ERROR_BAD_COMMAND:     // The device was disconnected
 				return LIBUSB_ERROR_NO_DEVICE;
-			case ERROR_ALREADY_EXISTS:  // already claimed
+			case ERROR_ALREADY_EXISTS:  // already initialized
 				return LIBUSB_ERROR_BUSY;
 			default:
-				usbi_err(ctx, "could not claim interface %u: %s", iface, windows_error_str(0));
+				usbi_err(ctx, "could not initialize interface %u: %s", iface, windows_error_str(0));
 				return LIBUSB_ERROR_ACCESS;
 			}
 		}
 		handle_priv->interface_handle[iface].dev_handle = handle_priv->interface_handle[initialized_iface].dev_handle;
 	}
+
+	usbi_dbg(ctx, "initialized interface %u", iface);
+
+	return LIBUSB_SUCCESS;
+}
+
+static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct libusb_context *ctx = usbi_handle_ctx(dev_handle);
+	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	HANDLE winusb_handle;
+	bool was_initialized;
+	int r;
+
+	CHECK_WINUSBX_AVAILABLE(sub_api);
+
+	was_initialized = HANDLE_VALID(handle_priv->interface_handle[iface].api_handle);
+
+	r = winusbx_initialize_interface(sub_api, dev_handle, iface);
+	if (r != 0)
+		return r;
+
+	winusb_handle = handle_priv->interface_handle[iface].api_handle;
+
+	if (exclusive_claim_requested(dev_handle)) {
+		if (WinUSBX[sub_api].ClaimInterface) {
+			if (!WinUSBX[sub_api].ClaimInterface(winusb_handle, iface, 0)) {
+				usbi_dbg(ctx, "could not claim interface %u: %s", iface, windows_error_str(0));
+				if (!was_initialized) {
+					WinUSBX[sub_api].Free(winusb_handle);
+					handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
+				}
+				return LIBUSB_ERROR_BUSY;
+			}
+		} else if (sub_api != SUB_API_WINUSB) {
+			// Too old to enforce; do not pretend otherwise
+			usbi_warn(ctx, "libusbK DLL does not support claiming interfaces");
+			if (!was_initialized) {
+				WinUSBX[sub_api].Free(winusb_handle);
+				handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
+			}
+			return LIBUSB_ERROR_NOT_SUPPORTED;
+		}
+		// WinUSB permits a single open, so exclusion is already in force
+	}
+
 	usbi_dbg(ctx, "claimed interface %u", iface);
-	handle_priv->active_interface = iface;
+
+	return LIBUSB_SUCCESS;
+}
+
+static int winusbx_deinitialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	HANDLE winusb_handle;
+
+	CHECK_WINUSBX_AVAILABLE(sub_api);
+
+	winusb_handle = handle_priv->interface_handle[iface].api_handle;
+	if (!HANDLE_VALID(winusb_handle))
+		return LIBUSB_ERROR_NOT_FOUND;
+
+	WinUSBX[sub_api].Free(winusb_handle);
+	handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
 
 	return LIBUSB_SUCCESS;
 }
@@ -3768,10 +4486,10 @@ static int winusbx_release_interface(int sub_api, struct libusb_device_handle *d
 	if (!HANDLE_VALID(winusb_handle))
 		return LIBUSB_ERROR_NOT_FOUND;
 
-	WinUSBX[sub_api].Free(winusb_handle);
-	handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
+	if (exclusive_claim_requested(dev_handle) && WinUSBX[sub_api].ReleaseInterface)
+		WinUSBX[sub_api].ReleaseInterface(winusb_handle, iface, 0);
 
-	return LIBUSB_SUCCESS;
+	return winusbx_deinitialize_interface(sub_api, dev_handle, iface);
 }
 
 /*
@@ -3883,7 +4601,7 @@ static int winusbx_submit_control_transfer(int sub_api, struct usbi_transfer *it
 	else
 		current_interface = get_valid_interface(transfer->dev_handle, USB_API_WINUSBX);
 	if (current_interface < 0) {
-		r = auto_claim(transfer, &current_interface, USB_API_WINUSBX);
+		r = auto_initialize(transfer, &current_interface, USB_API_WINUSBX);
 		if (r != LIBUSB_SUCCESS)
 			return r;
 	}
@@ -5230,6 +5948,48 @@ static void hid_close(int sub_api, struct libusb_device_handle *dev_handle)
 	}
 }
 
+static int hid_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+
+	UNUSED(sub_api);
+	CHECK_HID_AVAILABLE;
+
+	// NB: Disconnection detection is not possible in this function
+	if (priv->usb_interface[iface].path == NULL)
+		return LIBUSB_ERROR_NOT_FOUND; // invalid iface
+
+	// We use dev_handle as a flag for interface initialized
+	if (handle_priv->interface_handle[iface].dev_handle == INTERFACE_INITIALIZED)
+		return LIBUSB_ERROR_BUSY; // already initialized
+
+	handle_priv->interface_handle[iface].dev_handle = INTERFACE_INITIALIZED;
+
+	usbi_dbg(usbi_handle_ctx(dev_handle), "initialized interface %u", iface);
+
+	return LIBUSB_SUCCESS;
+}
+
+static int hid_deinitialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+
+	UNUSED(sub_api);
+	CHECK_HID_AVAILABLE;
+
+	if (priv->usb_interface[iface].path == NULL)
+		return LIBUSB_ERROR_NOT_FOUND; // invalid iface
+
+	if (handle_priv->interface_handle[iface].dev_handle != INTERFACE_INITIALIZED)
+		return LIBUSB_ERROR_NOT_FOUND; // not initialized
+
+	handle_priv->interface_handle[iface].dev_handle = INVALID_HANDLE_VALUE;
+
+	return LIBUSB_SUCCESS;
+}
+
 static int hid_claim_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
 {
 	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
@@ -5242,6 +6002,12 @@ static int hid_claim_interface(int sub_api, struct libusb_device_handle *dev_han
 	if (priv->usb_interface[iface].path == NULL)
 		return LIBUSB_ERROR_NOT_FOUND; // invalid iface
 
+	// Windows shares HID devices between applications; nothing to claim
+	if (exclusive_claim_requested(dev_handle)) {
+		usbi_warn(usbi_handle_ctx(dev_handle), "HID interfaces cannot be claimed exclusively");
+		return LIBUSB_ERROR_NOT_SUPPORTED;
+	}
+
 	// We use dev_handle as a flag for interface claimed
 	if (handle_priv->interface_handle[iface].dev_handle == INTERFACE_CLAIMED)
 		return LIBUSB_ERROR_BUSY; // already claimed
@@ -5249,7 +6015,6 @@ static int hid_claim_interface(int sub_api, struct libusb_device_handle *dev_han
 	handle_priv->interface_handle[iface].dev_handle = INTERFACE_CLAIMED;
 
 	usbi_dbg(usbi_handle_ctx(dev_handle), "claimed interface %u", iface);
-	handle_priv->active_interface = iface;
 
 	return LIBUSB_SUCCESS;
 }
@@ -5315,7 +6080,7 @@ static int hid_submit_control_transfer(int sub_api, struct usbi_transfer *itrans
 
 	current_interface = get_valid_interface(dev_handle, USB_API_HID);
 	if (current_interface < 0) {
-		r = auto_claim(transfer, &current_interface, USB_API_HID);
+		r = auto_initialize(transfer, &current_interface, USB_API_HID);
 		if (r != LIBUSB_SUCCESS)
 			return r;
 	}
@@ -5631,6 +6396,28 @@ static void composite_close(int sub_api, struct libusb_device_handle *dev_handle
 
 	if (available[SUB_API_MAX]) // HID driver
 		hid_close(SUB_API_NOTSET, dev_handle);
+}
+
+static int composite_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+
+	UNUSED(sub_api);
+	CHECK_SUPPORTED_API(priv->usb_interface[iface].apib, initialize_interface);
+
+	return priv->usb_interface[iface].apib->
+		initialize_interface(priv->usb_interface[iface].sub_api, dev_handle, iface);
+}
+
+static int composite_deinitialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+
+	UNUSED(sub_api);
+	CHECK_SUPPORTED_API(priv->usb_interface[iface].apib, deinitialize_interface);
+
+	return priv->usb_interface[iface].apib->
+		deinitialize_interface(priv->usb_interface[iface].sub_api, dev_handle, iface);
 }
 
 static int composite_claim_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
